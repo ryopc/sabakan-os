@@ -126,6 +126,7 @@ main() {
 
     # 起動完了検出パターン
     SERIAL_PATTERN='SabakanOS 起動完了|sabakan:.*#|sabakan login|root@sabakan'
+    PANIC_PATTERN='Kernel panic|Failed to execute /init|No working init found|VFS: Unable to mount root fs'
 
     # QEMU 起動 (-kernel/-initrd で直接ブート)
     # -serial stdio はシリアルポートを標準入出力に接続 (シリアルコンソール用)
@@ -133,31 +134,60 @@ main() {
     # -no-reboot は再起動ループを防ぐ
     # -device isa-debug-exit,iobase=0xf4,iosize=0x04 はゲストからの終了通知用
     # -append でカーネルコマンドラインを指定 (console=ttyS0 でシリアルコンソール有効化)
+    # QEMU は自前では終了しないため、バックグラウンド起動して
+    # シリアル出力を 1 秒間隔でポーリングし、起動完了/パニック/タイムアウト
+    # で明示的に終了させる。`timeout` コマンドに依存しない。
     set +e
-    timeout "${QEMU_TIMEOUT}" qemu-system-x86_64 \
+    qemu-system-x86_64 \
         -M q35 \
         -m 512M \
         -cpu qemu64 \
         -kernel "$KERNEL" \
         -initrd "$INITRAMFS" \
         -append "console=ttyS0,115200 earlyprintk=vga root=/dev/ram0 rw" \
-        -serial stdio \
+        -serial "file:${SERIAL_LOG}" \
         -display none \
         -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-        2>"$QEMU_STDERR" | tee "$SERIAL_LOG"
-    QEMU_EXIT_CODE=${PIPESTATUS[0]}
+        >/dev/null 2>"$QEMU_STDERR" &
+    QEMU_PID=$!
     set -e
 
-    # キャプチャしたシリアル出力を標準出力にも反映 (tee しているので既に出ているが念のため)
-    if [ -f "$SERIAL_LOG" ]; then
-        cat "$SERIAL_LOG"
+    boot_ok=0
+    panic=0
+    elapsed=0
+    while [ "$elapsed" -lt "$QEMU_TIMEOUT" ]; do
+        # QEMU がすでに終了している場合
+        if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            wait "$QEMU_PID" 2>/dev/null || true
+            break
+        fi
+
+        # カーネルパニック / 初期化失敗を即座に検出
+        if [ -f "$SERIAL_LOG" ] && grep -qE "$PANIC_PATTERN" "$SERIAL_LOG"; then
+            panic=1
+            break
+        fi
+
+        # 起動完了 / シェルプロンプトを検出
+        if [ -f "$SERIAL_LOG" ] && grep -qE "$SERIAL_PATTERN" "$SERIAL_LOG"; then
+            boot_ok=1
+            break
+        fi
+
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    # まだ動作中なら QEMU を終了させる
+    if kill -0 "$QEMU_PID" 2>/dev/null; then
+        kill "$QEMU_PID" 2>/dev/null || true
+        wait "$QEMU_PID" 2>/dev/null || true
     fi
 
-    # 起動完了検出
-    if [ -f "$SERIAL_LOG" ] && grep -qE "$SERIAL_PATTERN" "$SERIAL_LOG"; then
-        log "ブート成功: シリアル出力から起動完了/シェルプロンプトを検出"
-        exit 0
+    # キャプチャしたシリアル出力を標準出力に反映
+    if [ -f "$SERIAL_LOG" ]; then
+        cat "$SERIAL_LOG"
     fi
 
     if [ -s "$QEMU_STDERR" ]; then
@@ -165,13 +195,20 @@ main() {
         cat "$QEMU_STDERR"
     fi
 
-    if [ "$QEMU_EXIT_CODE" -eq 124 ] || [ "$QEMU_EXIT_CODE" -eq 137 ]; then
-        die "QEMU 起動がタイムアウトしました (${QEMU_TIMEOUT}秒)"
-    elif [ "$QEMU_EXIT_CODE" -ne 0 ]; then
-        die "QEMU が異常終了しました (終了コード: $QEMU_EXIT_CODE)"
-    else
-        die "ブート失敗: シリアル出力に起動完了/シェルプロンプトが検出されませんでした"
+    if [ "$panic" -eq 1 ]; then
+        die "ブート失敗: シリアル出力にカーネルパニック/初期化エラーを検出しました"
     fi
+
+    if [ "$boot_ok" -eq 1 ]; then
+        log "ブート成功: シリアル出力から起動完了/シェルプロンプトを検出"
+        exit 0
+    fi
+
+    if [ "$elapsed" -ge "$QEMU_TIMEOUT" ]; then
+        die "QEMU 起動がタイムアウトしました (${QEMU_TIMEOUT}秒)"
+    fi
+
+    die "ブート失敗: シリアル出力に起動完了/シェルプロンプトが検出されませんでした"
 }
 
 main "$@"

@@ -111,6 +111,7 @@ hostname sabakan 2>/dev/null || true
 /etc/init.d/rcS 2>/dev/null || true
 
 # 対話シェルを起動 (chroot 動作確認用)
+export PS1='sabakan:\w # '
 exec /bin/sh
 EOF
 chmod 755 "${TARGET}/init"
@@ -274,11 +275,26 @@ stage_busybox() {
         log "busybox は既に配置済み: ${TARGET}/bin/busybox"
         return 0
     fi
-    if command -v busybox >/dev/null 2>&1; then
-        cp "$(command -v busybox)" "${TARGET}/bin/busybox"
+    # initramfs には動的リンカ/共有ライブラリがないため、
+    # busybox は静的リンクバイナリである必要がある。
+    # ホストの busybox (多くのディストリビューションで動的リンク) は使用せず、
+    # 静的リンク busybox-static を最優先で採用する。
+    local static_busybox=""
+    if [ -x /usr/bin/busybox-static ]; then
+        static_busybox=/usr/bin/busybox-static
+    elif command -v busybox-static >/dev/null 2>&1; then
+        static_busybox="$(command -v busybox-static)"
+    fi
+
+    if [ -n "$static_busybox" ]; then
+        cp "$static_busybox" "${TARGET}/bin/busybox"
         chmod 755 "${TARGET}/bin/busybox"
-        log "busybox をホストからコピー: ${TARGET}/bin/busybox"
+        log "busybox (静的) を配置: ${TARGET}/bin/busybox ($static_busybox)"
         return 0
+    fi
+
+    if command -v busybox >/dev/null 2>&1; then
+        warn "ホストの busybox は静的リンクではないため initramfs では使用しません: $(command -v busybox)"
     fi
     # 静的リンク busybox のダウンロードを試行 (x86_64、ベストエフォート)
     for u in \
